@@ -21,6 +21,12 @@ var qrcode = function() {
   // qrcode
   //---------------------------------------------------------------------
 
+  // Exact ISO mask penalty is the default (bit-identical to upstream).
+  // Streaming senders can opt into "turbo" mask evaluation, which scores
+  // candidate masks on a prefix of the matrix: still picks among all 8
+  // valid ISO masks, but skips most of the 8x penalty scan.
+  var defaultFastMask = false;
+
   /**
    * qrcode
    * @param typeNumber 1 to 40
@@ -37,8 +43,11 @@ var qrcode = function() {
     var _moduleCount = 0;
     var _dataCache = null;
     var _dataList = [];
+    var fastMask = defaultFastMask;
 
     var _this = {};
+
+    _this.setFastMask = function (on) { fastMask = !!on; };
 
     var makeImpl = function(test, maskPattern) {
 
@@ -461,16 +470,18 @@ var qrcode = function() {
       var mat = new Uint8Array(total);
       var best = null;
       var bestPattern = 0;
-      var minLost = 0;
+      var minLost = Infinity;
       var dp = tpl.dataPos, mb = tpl.maskBits, base = tpl.base;
+      var scoreFn = fastMask ? qrLostPointPrefix : qrLostPoint;
+      var prefixRows = fastMask ? Math.max(8, Math.min(n, Math.ceil(n / 8))) : n;
       for (var m = 0; m < 8; m++) {
         mat.set(base);
         var mo = m * dCount;
         for (var d = 0; d < dCount; d++) {
           mat[dp[d]] = raw[d] ^ mb[mo + d];
         }
-        var lost = qrLostPoint(mat, n);
-        if (m == 0 || minLost > lost) {
+        var lost = scoreFn(mat, n, minLost, prefixRows);
+        if (lost < minLost) {
           minLost = lost;
           bestPattern = m;
           best = mat.slice();
@@ -2530,63 +2541,112 @@ var qrcode = function() {
     return qrCreateBytes(buffer, rsBlocks);
   };
 
-  var qrLostPoint = function (mat, n) {
-    var lost = 0;
-    var r, c, b0, b1, b2, base;
-    // LEVEL1: interior 3x3 same-colour neighbourhood penalty.
-    for (r = 1; r < n - 1; r++) {
-      b0 = (r - 1) * n; b1 = r * n; b2 = (r + 1) * n;
-      for (c = 1; c < n - 1; c++) {
-        var s = mat[b0 + c - 1] + mat[b0 + c] + mat[b0 + c + 1] +
-          mat[b1 + c - 1] + mat[b1 + c] + mat[b1 + c + 1] +
-          mat[b2 + c - 1] + mat[b2 + c] + mat[b2 + c + 1];
-        if (mat[b1 + c]) {
-          if (s >= 7) lost += s - 3;
-        } else {
-          if (s <= 2) lost += 6 - s;
-        }
-      }
-    }
-    // LEVEL2: 2x2 blocks of one colour.
-    for (r = 0; r < n - 1; r++) {
-      b0 = r * n; b1 = b0 + n;
-      for (c = 0; c < n - 1; c++) {
-        var cnt = mat[b0 + c] + mat[b0 + c + 1] + mat[b1 + c] + mat[b1 + c + 1];
-        if (cnt === 0 || cnt === 4) lost += 3;
-      }
-    }
-    // LEVEL3: 1:1:3:1:1 finder-like patterns horizontally and vertically.
+  // Reusable scratch buffers for the exact / prefix mask penalty evaluators.
+  // All penalty terms are non-negative, so once the running score exceeds the
+  // best mask so far we can abort early without changing which mask wins.
+  var qrRowBuf = null, qrRowRings = null, qrColBuf = null, qrRingN = 0;
+  function qrEnsureBuf(n) {
+    if (qrRingN === n && qrRowBuf) return;
+    qrRowBuf = new Int32Array(3 * n);
+    qrRowRings = [
+      qrRowBuf.subarray(0, n),
+      qrRowBuf.subarray(n, 2 * n),
+      qrRowBuf.subarray(2 * n, 3 * n),
+    ];
+    qrColBuf = new Int32Array(n);
+    qrRingN = n;
+  }
+
+  /**
+   * Exact ISO/IEC 18004 mask penalty (identical result to the original
+   * implementation), with optional early-exit limit and prefix-row mode.
+   * When maxRows < n (turbo mode), only the first maxRows rows are scored,
+   * and dark balance is extrapolated from that sample.
+   */
+  var qrLostPoint = function (mat, n, limit, maxRows) {
+    var lost = 0, r, c, b0, b1, base;
+    if (limit === undefined) limit = Infinity;
+    var rows = (maxRows === undefined) ? n : Math.max(2, Math.min(n, maxRows));
+    var partial = rows < n;
+    qrEnsureBuf(n);
+    var rings = qrRowRings, colWin = qrColBuf;
+    colWin.fill(0);
     var pattern = 93; // 0b1011101
-    for (r = 0; r < n; r++) {
+
+    // Row 0: horizontal LEVEL3 window + horizontal 3-cell sums for LEVEL1.
+    base = 0;
+    var win = 0, darkCount = 0;
+    for (c = 0; c < n; c++) {
+      var v = mat[c];
+      darkCount += v;
+      win = ((win << 1) | v) & 127;
+      if (c >= 6 && win === pattern) lost += 40;
+    }
+    for (c = 1; c < n - 1; c++) rings[0][c] = mat[c - 1] + mat[c] + mat[c + 1];
+    if (lost > limit) return lost;
+
+    for (r = 1; r < rows; r++) {
       base = r * n;
-      var win = 0;
+      var curRing = rings[r % 3];
+      win = 0;
       for (c = 0; c < n; c++) {
-        win = ((win << 1) | mat[base + c]) & 127;
+        var v = mat[base + c];
+        darkCount += v;
+        win = ((win << 1) | v) & 127;
         if (c >= 6 && win === pattern) lost += 40;
       }
+      for (c = 1; c < n - 1; c++) curRing[c] = mat[base + c - 1] + mat[base + c] + mat[base + c + 1];
+      // LEVEL2: 2x2 uniform blocks for row pair (r-1, r).
+      b0 = base - n;
+      for (c = 0; c < n - 1; c++) {
+        var cnt = mat[b0 + c] + mat[b0 + c + 1] + mat[base + c] + mat[base + c + 1];
+        if (cnt === 0 || cnt === 4) lost += 3;
+      }
+      // LEVEL1: interior 3x3 same-colour neighbourhood penalty for row r-1.
+      if (r >= 2) {
+        var ta = rings[(r + 1) % 3], tb = rings[(r + 2) % 3];
+        b1 = base - n;
+        for (c = 1; c < n - 1; c++) {
+          var s = ta[c] + tb[c] + curRing[c];
+          if (mat[b1 + c]) {
+            if (s >= 7) lost += s - 3;
+          } else {
+            if (s <= 2) lost += 6 - s;
+          }
+        }
+      }
+      if (lost > limit) return lost;
     }
-    var colWin = new Int32Array(n);
-    for (r = 0; r < n; r++) {
+
+    // LEVEL3 vertical: 1:1:3:1:1 finder-like patterns down the columns.
+    for (r = 0; r < rows; r++) {
       base = r * n;
       for (c = 0; c < n; c++) {
         var w = ((colWin[c] << 1) | mat[base + c]) & 127;
         colWin[c] = w;
         if (r >= 6 && w === pattern) lost += 40;
       }
+      if (lost > limit) return lost;
     }
-    // LEVEL4: dark/light balance.
-    var darkCount = 0;
-    for (r = 0; r < n; r++) {
-      base = r * n;
-      for (c = 0; c < n; c++) darkCount += mat[base + c];
-    }
+    // LEVEL4: dark/light balance (same float expression as upstream).
+    if (partial) darkCount = darkCount * n / rows;
     var ratio = Math.abs(100 * darkCount / n / n - 50) / 5;
     lost += ratio * 10;
     return lost;
   };
 
+  // Turbo mode: score only the first eighth of the matrix (min 8 rows).
+  // All eight ISO masks are still valid QR encodings; this only picks
+  // which one to use, so it cannot corrupt the payload.
+  var qrLostPointPrefix = function (mat, n, limit, rows) {
+    return qrLostPoint(mat, n, limit, rows || Math.max(8, Math.ceil(n / 8)));
+  };
+
   //---------------------------------------------------------------------
   // returns qrcode function.
+
+  qrcode.setFastMask = function (on) { defaultFastMask = !!on; };
+  qrcode.getFastMask = function () { return defaultFastMask; };
 
   return qrcode;
 }();

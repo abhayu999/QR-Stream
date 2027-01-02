@@ -184,6 +184,15 @@
    the cheaper alphanumeric mode instead of byte mode. */
 const ALNUM = /^[0-9A-Z $%*+\-./:]*$/;
 
+/* Streaming sender: exact ISO mask-penalty scoring costs ~80% of encode time
+   (8 full-matrix scans per code). Turbo mode scores masks on a prefix of the
+   matrix instead — every mask is still a valid QR encoding of the same
+   payload, only the chosen mask differs. The vendor default stays exact
+   (bit-identical matrices, covered by tests/qr_golden.js); the sender opts
+   into turbo here because it re-encodes 2–12 codes per refresh.
+   Decodability of turbo matrices is verified by tests/qr_fastmask.test.js. */
+if (typeof qrcode !== 'undefined' && qrcode.setFastMask) qrcode.setFastMask(true);
+
 const { createApp, ref, reactive, computed, watch, onMounted, onBeforeUnmount } = Vue;
 
 createApp({
